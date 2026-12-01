@@ -8,11 +8,12 @@
   var NF_LIVE = { view: 'up', cur: 'ALL', imp: { high: 1, med: 1, low: 0, hol: 1 } };
   var MKT_CAT = 'all';
   var MKT_Q = '';
-  var CHART = { sym: 'XAUUSD', tf: '15m', bars: [], embedSym: '', loading: false, err: '', hoverIdx: null, quote: null };
+  var CHART = { sym: 'XAUUSD', tf: '15m', bars: [], embedSym: 'OANDA:XAUUSD', loading: false, err: '', hoverIdx: null, quote: null };
   var QUOTE_TIMER = null;
   var CHART_TIMER = null;
   var NEWS_TIMER = null;
   var ALL_QUOTES_TS = 0;
+  var QUOTES_IN_FLIGHT = false;
 
   var API_BASE = (window.FXJ_API_BASE || '').replace(/\/+$/, '');
   var STATIC_MODE = !API_BASE && (typeof location !== 'undefined') && (
@@ -765,8 +766,10 @@
     var changed = CHART.sym !== c;
     CHART.sym = c;
     CHART.hoverIdx = null;
-    if (changed || forceFetch || (!CHART.bars.length && !CHART.embedSym)) {
-      fetchChartData(c, CHART.tf);
+    CHART.embedSym = tvTickerOf(c);
+    CHART.bars = [];
+    if (changed || forceFetch) {
+      fetchChartData(c, CHART.tf, !!forceFetch);
     } else {
       updateChartCardInPlace();
     }
@@ -868,56 +871,20 @@
     return !!tvSym;
   }
 
-  async function fetchChartData(sym, tf) {
-    CHART.loading = true;
-    CHART.err = '';
+  async function fetchChartData(sym, tf, forceReload) {
+    var tvSym = tvTickerOf(sym);
+    CHART.bars = [];
+    CHART.embedSym = tvSym;
+    CHART.quote = LQ[sym] || CHART.quote;
+    CHART.loading = false;
+    CHART.err = tvSym ? '' : 'No TradingView chart available for ' + sym + '.';
+
     if (ACTIVE_TAB === 'chart') {
-      if ($('ch-cwrap')) updateChartCardInPlace();
+      if ($('ch-cwrap')) updateChartCardInPlace(!!forceReload);
       else renderChartView();
     }
-    try {
-      if (!STATIC_MODE) {
-        var res = await fetch(apiUrl('/api/market/chart?symbol=' + encodeURIComponent(sym) + '&interval=' + encodeURIComponent(tf)));
-        var ct = (res.headers && res.headers.get('content-type')) || '';
-        if (!res.ok || ct.indexOf('json') < 0) {
-          STATIC_MODE = true;
-        } else {
-          var data = await res.json();
-          if (CHART.sym === sym && CHART.tf === tf) {
-            CHART.bars = Array.isArray(data.bars) ? data.bars : [];
-            CHART.embedSym = '';
-            if (data.quote) {
-              LQ[sym] = data.quote;
-              CHART.quote = data.quote;
-            }
-            CHART.loading = false;
-            CHART.err = CHART.bars.length ? '' : 'No candle history available right now.';
-            if (ACTIVE_TAB === 'chart') {
-              if ($('ch-cwrap')) updateChartCardInPlace();
-              else renderChartView();
-            }
-            return;
-          }
-        }
-      }
-
-      await fetchChartDataStatic(sym, tf);
-      if (ACTIVE_TAB === 'chart' && CHART.sym === sym && CHART.tf === tf) {
-        if ($('ch-cwrap')) updateChartCardInPlace();
-        else renderChartView();
-      }
-    } catch (e) {
-      if (!STATIC_MODE) {
-        STATIC_MODE = true;
-        await fetchChartDataStatic(sym, tf);
-      } else if (CHART.sym === sym && CHART.tf === tf) {
-        CHART.loading = false;
-        CHART.err = 'Could not load candlestick data. Retrying…';
-      }
-      if (ACTIVE_TAB === 'chart') {
-        if ($('ch-cwrap')) updateChartCardInPlace();
-        else renderChartView();
-      }
+    if (!LQ[sym]) {
+      fetchLiveQuotes([sym]);
     }
   }
 
@@ -944,13 +911,14 @@
       '&hidesidetoolbar=1&symboledit=0&saveimage=0&toolbarbg=' + bg +
       '&theme=' + theme + '&style=1&timezone=Asia%2FKarachi&locale=en';
     return '<iframe data-tv-key="' + esc(tvKey) + '" src="' + esc(src) + '" ' +
-      'style="width:100%;height:350px;border:0;border-radius:10px;display:block;background:var(--card)" ' +
-      'loading="lazy" allowtransparency="true"></iframe>';
+      'style="width:100%;height:390px;border:0;border-radius:12px;display:block;background:var(--card)" ' +
+      'loading="eager" allowtransparency="true"></iframe>';
   }
 
   function buildCandleSvg(sym, bars, q) {
-    if ((!bars || !bars.length) && CHART.embedSym) {
-      return buildTvEmbedHtml(sym, CHART.embedSym);
+    var tvSym = CHART.embedSym || tvTickerOf(sym);
+    if (tvSym) {
+      return buildTvEmbedHtml(sym, tvSym);
     }
     if (!bars || !bars.length) {
       return '<div class="n" style="padding:40px 12px;text-align:center">' +
@@ -1138,7 +1106,13 @@
       '</table>';
   }
 
-  function updateChartCardInPlace() {
+  function setHtmlIfChanged(el, html) {
+    if (!el || el._lastHtml === html) return;
+    el._lastHtml = html;
+    el.innerHTML = html;
+  }
+
+  function updateChartCardInPlace(forceReload) {
     var sym = CHART.sym;
     var meta = INST_META[sym] || { name: sym, cat: 'Market' };
     var q = LQ[sym] || CHART.quote;
@@ -1156,20 +1130,20 @@
     Array.prototype.forEach.call(document.querySelectorAll('[data-ctf]'), function (btn) {
       btn.classList.toggle('on', btn.dataset.ctf === CHART.tf);
     });
-    if ($('ch-head')) $('ch-head').innerHTML = chartHeaderHtml(sym, meta, q, openOnSym, openFlOnSym);
-    if ($('ch-px')) $('ch-px').innerHTML = chartPxHtml(sym, q, activeBar);
-    if ($('ch-ohlc') && CHART.hoverIdx == null) $('ch-ohlc').innerHTML = ohlcSummaryHtml(sym, activeBar);
+    setHtmlIfChanged($('ch-head'), chartHeaderHtml(sym, meta, q, openOnSym, openFlOnSym));
+    setHtmlIfChanged($('ch-px'), chartPxHtml(sym, q, activeBar));
+    if (CHART.hoverIdx == null) setHtmlIfChanged($('ch-ohlc'), ohlcSummaryHtml(sym, activeBar));
     var wrap = $('ch-cwrap');
     if (wrap) {
       var wantKey = sym + ':' + CHART.tf + ':' + tvWidgetTheme();
       var existingTv = wrap.querySelector('iframe[data-tv-key]');
-      if (!bars.length && CHART.embedSym && existingTv && existingTv.getAttribute('data-tv-key') === wantKey) {
-        // Keep TradingView interactive iframe intact across 3.5s quote ticks
+      if (!forceReload && existingTv && existingTv.getAttribute('data-tv-key') === wantKey) {
+        // Keep TradingView interactive iframe intact without reloading
       } else {
         wrap.innerHTML = buildCandleSvg(sym, bars, q);
       }
     }
-    if ($('ch-exec')) $('ch-exec').innerHTML = chartExecHtml(sym, q);
+    setHtmlIfChanged($('ch-exec'), chartExecHtml(sym, q));
   }
 
   function updateMarketTableRowsInPlace() {
@@ -1203,7 +1177,7 @@
       return;
     }
 
-    // 1. Update Watchlist strip prices in place
+    // 1. Update Watchlist strip prices in place (only touch changed DOM text)
     var wlStrip = $('ch-wl');
     if (wlStrip) {
       Array.prototype.forEach.call(wlStrip.querySelectorAll('.wl-item'), function (btn) {
@@ -1212,10 +1186,13 @@
         btn.classList.toggle('on', sym === CHART.sym);
         var pEl = btn.querySelector('.wl-p');
         var cEl = btn.querySelector('small');
-        if (pEl) pEl.textContent = q ? fmtPx(sym, q.mid) : '—';
+        var nextP = q ? fmtPx(sym, q.mid) : '—';
+        if (pEl && pEl.textContent !== nextP) pEl.textContent = nextP;
         if (cEl && q) {
-          cEl.className = q.changePct >= 0 ? 'g' : 'l';
-          cEl.textContent = (q.changePct >= 0 ? '+' : '') + f2(q.changePct) + '%';
+          var nextCls = q.changePct >= 0 ? 'g' : 'l';
+          var nextC = (q.changePct >= 0 ? '+' : '') + f2(q.changePct) + '%';
+          if (cEl.className !== nextCls) cEl.className = nextCls;
+          if (cEl.textContent !== nextC) cEl.textContent = nextC;
         }
       });
     }
@@ -1225,7 +1202,7 @@
     if ((S.open || []).length > 0) {
       if (chOpen) {
         chOpen.classList.remove('hide');
-        chOpen.innerHTML = openRunningChartHtml();
+        setHtmlIfChanged(chOpen, openRunningChartHtml());
       } else {
         renderChartView();
         return;
@@ -1234,10 +1211,10 @@
       chOpen.classList.add('hide');
     }
 
-    // 2. Update active Chart header, price bar, OHLC, SVG & Buy/Sell buttons in place
-    updateChartCardInPlace();
+    // 2. Update active Chart header, price bar, OHLC & Buy/Sell buttons in place
+    updateChartCardInPlace(false);
 
-    // 3. Update Market Quotes table cells in place
+    // 3. Update Market Quotes table cells in place only when changed
     var tbl = $('ch-tbl');
     if (tbl) {
       Array.prototype.forEach.call(tbl.querySelectorAll('tr[data-mq-row]'), function (tr) {
@@ -1248,12 +1225,17 @@
         var aEl = tr.querySelector('[data-mq-a]');
         var sEl = tr.querySelector('[data-mq-s]');
         var cEl = tr.querySelector('[data-mq-c]');
-        if (bEl) bEl.textContent = fmtPx(s, mq.bid);
-        if (aEl) aEl.textContent = fmtPx(s, mq.ask);
-        if (sEl) sEl.textContent = String(mq.spreadPips);
+        var bTxt = fmtPx(s, mq.bid);
+        var aTxt = fmtPx(s, mq.ask);
+        var sTxt = String(mq.spreadPips);
+        var cCls = mq.changePct >= 0 ? 'g' : 'l';
+        var cTxt = (mq.changePct >= 0 ? '+' : '') + f2(mq.changePct) + '%';
+        if (bEl && bEl.textContent !== bTxt) bEl.textContent = bTxt;
+        if (aEl && aEl.textContent !== aTxt) aEl.textContent = aTxt;
+        if (sEl && sEl.textContent !== sTxt) sEl.textContent = sTxt;
         if (cEl) {
-          cEl.className = mq.changePct >= 0 ? 'g' : 'l';
-          cEl.textContent = (mq.changePct >= 0 ? '+' : '') + f2(mq.changePct) + '%';
+          if (cEl.className !== cCls) cEl.className = cCls;
+          if (cEl.textContent !== cTxt) cEl.textContent = cTxt;
         }
       });
     }
@@ -1503,6 +1485,7 @@
 
   /* ===== Live Quotes Polling ===== */
   async function fetchLiveQuotes(extraSyms, includeAll) {
+    if (QUOTES_IN_FLIGHT) return;
     var syms = {};
     WATCHLIST.forEach(function (s) { syms[s] = 1; });
     (S.open || []).forEach(function (t) {
@@ -1520,13 +1503,14 @@
         if (INST_META[c]) syms[c] = 1;
       });
     }
-    if (includeAll || (ACTIVE_TAB === 'chart' && Date.now() - ALL_QUOTES_TS > 10000)) {
+    if ((includeAll || ACTIVE_TAB === 'chart') && Date.now() - ALL_QUOTES_TS > 15000) {
       ALL_SYMBOLS.forEach(function (s) { syms[s] = 1; });
       ALL_QUOTES_TS = Date.now();
     }
 
     var list = Object.keys(syms).slice(0, 45);
     if (!list.length) return;
+    QUOTES_IN_FLIGHT = true;
     try {
       if (!STATIC_MODE) {
         var res = await fetch(apiUrl('/api/market/quotes?symbols=' + encodeURIComponent(list.join(','))));
@@ -1547,6 +1531,8 @@
       } else {
         LQS_META.err = 'Offline';
       }
+    } finally {
+      QUOTES_IN_FLIGHT = false;
     }
   }
 
@@ -1843,9 +1829,13 @@
     if (k === 'str') strR();
     if (k === 'news') newsR();
     if (k === 'chart') {
-      renderChartView();
-      if (!CHART.bars.length && !CHART.embedSym) fetchChartData(CHART.sym, CHART.tf);
-      fetchLiveQuotes(ALL_SYMBOLS, true);
+      CHART.embedSym = tvTickerOf(CHART.sym);
+      if ($('ch-cwrap')) {
+        updateChartLiveInPlace();
+      } else {
+        renderChartView();
+      }
+      if (Date.now() - ALL_QUOTES_TS > 10000) fetchLiveQuotes(ALL_SYMBOLS, true);
     }
   };
 
@@ -1880,8 +1870,14 @@
     if (!el) return;
 
     if (el.dataset.chart) {
+      var targetSym = canonPair(el.dataset.chart);
+      if (INST_META[targetSym]) {
+        CHART.sym = targetSym;
+        CHART.embedSym = tvTickerOf(targetSym);
+        CHART.bars = [];
+        CHART.hoverIdx = null;
+      }
       tab('chart');
-      selectChartSymbol(el.dataset.chart, true);
       return;
     }
     if (el.dataset.ctf) {
@@ -1891,7 +1887,7 @@
       return;
     }
     if (el.id === 'c-ref') {
-      fetchChartData(CHART.sym, CHART.tf);
+      fetchChartData(CHART.sym, CHART.tf, true);
       fetchLiveQuotes([CHART.sym]);
       return;
     }
@@ -1988,20 +1984,18 @@
     });
   }
 
-  document.addEventListener('pointermove', handleChartMove);
-  document.addEventListener('pointerdown', handleChartMove);
-
   /* ===== Boot Loops ===== */
   fetchLiveQuotes(WATCHLIST);
   fetchLiveNews();
   if (QUOTE_TIMER) clearInterval(QUOTE_TIMER);
   if (CHART_TIMER) clearInterval(CHART_TIMER);
   if (NEWS_TIMER) clearInterval(NEWS_TIMER);
-  QUOTE_TIMER = setInterval(function () { fetchLiveQuotes(); }, 3500);
-  CHART_TIMER = setInterval(function () {
-    if (ACTIVE_TAB === 'chart' && !CHART.embedSym) fetchChartData(CHART.sym, CHART.tf);
-  }, 15000);
-  NEWS_TIMER = setInterval(fetchLiveNews, 180000);
+  QUOTE_TIMER = setInterval(function () {
+    if (typeof document === 'undefined' || !document.hidden) fetchLiveQuotes();
+  }, 5000);
+  NEWS_TIMER = setInterval(function () {
+    if (typeof document === 'undefined' || !document.hidden) fetchLiveNews();
+  }, 180000);
 
   // Re-render dashboard with live helpers initialized
   all();
