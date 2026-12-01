@@ -1,0 +1,8 @@
+{
+  "name": "FX Journal",
+  "description": "Real-time forex, gold, indices, and crypto trading journal with live market quotes, floating P/L tracking, prop firm drawdown monitoring, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
