@@ -14,6 +14,15 @@
   var NEWS_TIMER = null;
   var ALL_QUOTES_TS = 0;
   var QUOTES_IN_FLIGHT = false;
+  var HIT_AUDIO_CTX = null;
+  var HIT_SOUND_ON = true;
+  var HIT_SEEN = {};
+  var HIT_QUEUE = [];
+  try {
+    HIT_SOUND_ON = localStorage.getItem('fxj_snd') !== '0';
+    var savedHits = JSON.parse(localStorage.getItem('fxj_hits_v1') || '{}');
+    if (savedHits && typeof savedHits === 'object') HIT_SEEN = savedHits;
+  } catch (e) {}
 
   var API_BASE = (window.FXJ_API_BASE || '').replace(/\/+$/, '');
   var STATIC_MODE = !API_BASE && (typeof location !== 'undefined') && (
@@ -22,6 +31,197 @@
   );
   function apiUrl(path) {
     return (API_BASE ? API_BASE : '.') + path;
+  }
+
+  function ensureAudioCtx() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!HIT_AUDIO_CTX) HIT_AUDIO_CTX = new AC();
+      if (HIT_AUDIO_CTX.state === 'suspended' && HIT_AUDIO_CTX.resume) {
+        HIT_AUDIO_CTX.resume().catch(function () {});
+      }
+      return HIT_AUDIO_CTX;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function playAlertTone(kind) {
+    if (!HIT_SOUND_ON) return;
+    var ctx = ensureAudioCtx();
+    if (!ctx) return;
+    try {
+      var now = ctx.currentTime;
+      var notes = kind === 'sl'
+        ? [[392, 0, 0.14, 'triangle'], [293.66, 0.16, 0.24, 'triangle']]
+        : [[587.33, 0, 0.11, 'sine'], [783.99, 0.12, 0.12, 'sine'], [1046.5, 0.25, 0.22, 'sine']];
+      notes.forEach(function (n) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = n[3];
+        osc.frequency.setValueAtTime(n[0], now + n[1]);
+        gain.gain.setValueAtTime(0.001, now + n[1]);
+        gain.gain.exponentialRampToValueAtTime(0.16, now + n[1] + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + n[1] + n[2]);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n[1]);
+        osc.stop(now + n[1] + n[2] + 0.02);
+      });
+    } catch (e) {}
+  }
+
+  function saveHitSeen() {
+    try {
+      var keys = Object.keys(HIT_SEEN);
+      if (keys.length > 80) {
+        keys.slice(0, keys.length - 80).forEach(function (k) { delete HIT_SEEN[k]; });
+      }
+      localStorage.setItem('fxj_hits_v1', JSON.stringify(HIT_SEEN));
+    } catch (e) {}
+  }
+
+  function renderHitBar() {
+    var bar = $('fx-hit-bar');
+    if (!HIT_QUEUE.length) {
+      if (bar) bar.innerHTML = '';
+      return;
+    }
+    if (!bar && document.body && document.body.appendChild) {
+      bar = document.createElement('div');
+      bar.id = 'fx-hit-bar';
+      document.body.appendChild(bar);
+    }
+    if (!bar) return;
+    bar.innerHTML = HIT_QUEUE.slice(0, 3).map(function (h) {
+      var isSl = h.kind === 'sl' || h.kind === 'be';
+      var badgeCls = isSl ? 'pr' : 'pg';
+      var flStr = h.floatPl == null ? '' : ' · Float <b class="' + cls(h.floatPl) + '">' + sgn(h.floatPl) + '</b>';
+      var actions = '';
+      if (h.kind === 'tp1') {
+        actions = '<button type="button" data-hact="tp1:' + h.id + ':' + esc(h.key) + '">Book TP1</button>' +
+          (h.be ? '' : '<button type="button" class="alt" data-hact="be:' + h.id + ':' + esc(h.key) + '">SL → BE</button>') +
+          '<button type="button" class="alt" data-hact="close:' + h.id + ':TP1:' + esc(h.livePxStr) + ':' + esc(h.key) + '">Close All</button>';
+      } else if (h.kind === 'tp2' || h.kind === 'tp') {
+        actions = '<button type="button" data-hact="close:' + h.id + ':' + esc(h.outCode) + ':' + esc(h.livePxStr) + ':' + esc(h.key) + '">Close Trade</button>' +
+          (h.be ? '' : '<button type="button" class="alt" data-hact="be:' + h.id + ':' + esc(h.key) + '">SL → BE</button>');
+      } else {
+        actions = '<button type="button" class="warn" data-hact="close:' + h.id + ':' + esc(h.outCode) + ':' + esc(h.livePxStr) + ':' + esc(h.key) + '">Close @ ' + esc(h.outCode) + '</button>' +
+          '<button type="button" class="alt" data-chart="' + esc(h.sym) + '">Chart</button>';
+      }
+      return '<div class="hit-card' + (isSl ? ' sl' : '') + '">' +
+        '<div class="hit-top">' +
+        '<div class="hit-ttl"><span>' + esc(h.pair) + ' ' + (h.buy ? '▲' : '▼') + '</span><span class="pill ' + badgeCls + '">' + esc(h.label) + '</span></div>' +
+        '<button type="button" class="hit-x" data-hact="dismiss:' + esc(h.key) + '" aria-label="Dismiss">✕</button>' +
+        '</div>' +
+        '<div class="hit-msg">Target <b>' + esc(h.targetStr) + '</b> · Live <b>' + esc(h.livePxStr) + '</b>' + flStr + '</div>' +
+        '<div class="hit-act">' + actions + '</div>' +
+        '</div>';
+    }).join('');
+  }
+
+  function checkTradeTargetAlerts() {
+    var open = S.open || [];
+    var openIds = {};
+    open.forEach(function (t) { openIds[t.id] = t; });
+
+    // Remove alerts for trades that were closed/deleted and refresh live P/L on remaining alerts
+    HIT_QUEUE = HIT_QUEUE.filter(function (h) {
+      var t = openIds[h.id];
+      if (!t) return false;
+      var q = liveQuoteOf(t.pair);
+      if (q && !t.mkManual) {
+        var px = isBuySide(t) ? q.bid : q.ask;
+        h.livePxStr = fmtPx(t.pair, px);
+        h.floatPl = floatOf(t);
+        h.be = !!t.be;
+      }
+      return true;
+    });
+
+    var addedNew = false;
+    var soundKind = '';
+
+    open.forEach(function (t) {
+      if (t.mkManual) return;
+      var q = liveQuoteOf(t.pair);
+      if (!q) return;
+      var buy = isBuySide(t);
+      var mk = buy ? q.bid : q.ask;
+      if (!isFinite(mk)) return;
+
+      var entry = numVal(t.entry);
+      var sl = numVal(t.sl);
+      var tp = numVal(t.tp);
+      var tp2 = numVal(t.tp2);
+      var tp1 = numVal(t.tp1);
+      var cSym = canonPair(t.pair);
+
+      var hit = null;
+      if (isFinite(sl) && (buy ? mk <= sl : mk >= sl)) {
+        var isBe = !!t.be && isFinite(entry) && Math.abs(sl - entry) <= pipSizeOf(cSym);
+        hit = {
+          kind: isBe ? 'be' : 'sl',
+          label: isBe ? 'BE Hit' : 'SL Hit',
+          outCode: isBe ? 'BE' : 'SL',
+          targetVal: sl,
+          targetRaw: t.sl
+        };
+      } else if (isFinite(tp) && (buy ? mk >= tp : mk <= tp)) {
+        hit = { kind: 'tp', label: 'TP Hit', outCode: 'TP', targetVal: tp, targetRaw: t.tp };
+      } else if (isFinite(tp2) && (buy ? mk >= tp2 : mk <= tp2)) {
+        hit = { kind: 'tp2', label: 'TP2 Hit', outCode: 'TP2', targetVal: tp2, targetRaw: t.tp2 };
+      } else if (isFinite(tp1) && (buy ? mk >= tp1 : mk <= tp1)) {
+        hit = { kind: 'tp1', label: 'TP1 Hit', outCode: 'TP1', targetVal: tp1, targetRaw: t.tp1 };
+      }
+
+      if (!hit) return;
+      var key = t.id + ':' + hit.kind + ':' + hit.targetVal;
+      if (HIT_SEEN[key]) return;
+
+      HIT_SEEN[key] = Date.now();
+      // If a higher TP was hit directly, suppress lower TP levels for the same trade
+      if (hit.kind === 'tp') {
+        if (isFinite(tp2)) HIT_SEEN[t.id + ':tp2:' + tp2] = Date.now();
+        if (isFinite(tp1)) HIT_SEEN[t.id + ':tp1:' + tp1] = Date.now();
+      } else if (hit.kind === 'tp2' && isFinite(tp1)) {
+        HIT_SEEN[t.id + ':tp1:' + tp1] = Date.now();
+      }
+      saveHitSeen();
+
+      var liveStr = fmtPx(t.pair, mk);
+      var fl = floatOf(t);
+      HIT_QUEUE.unshift({
+        key: key,
+        id: t.id,
+        sym: cSym,
+        pair: t.pair,
+        buy: buy,
+        kind: hit.kind,
+        label: hit.label,
+        outCode: hit.outCode,
+        targetStr: String(hit.targetRaw || fmtPx(t.pair, hit.targetVal)),
+        livePxStr: liveStr,
+        floatPl: fl,
+        be: !!t.be
+      });
+      addedNew = true;
+      soundKind = (hit.kind === 'sl' || hit.kind === 'be') ? 'sl' : 'tp';
+
+      try {
+        if (window.Notification && Notification.permission === 'granted') {
+          new Notification('FX Journal · ' + t.pair + ' ' + hit.label, {
+            body: 'Live ' + liveStr + (fl != null ? ' · Float ' + sgn(fl) : '')
+          });
+        }
+      } catch (e) {}
+    });
+
+    if (addedNew && soundKind) {
+      playAlertTone(soundKind);
+    }
+    renderHitBar();
   }
 
   var INST_META = {
@@ -234,13 +434,33 @@
       var f = floatOf(t);
       var mk = livePxOf(t);
       var cSym = canonPair(t.pair);
+      var buy = isBuySide(t);
       var hasLive = !t.mkManual && !!liveQuoteOf(t.pair);
       var floatCell = f !== null ? sgn(f) : (INST_META[cSym] && !LQS_META.ts ? '…' : '-');
-      return '<tr><td><button type="button" class="lk-btn" data-chart="' + esc(cSym) + '" style="font-size:12.5px;color:var(--tx)">' + esc(t.pair) + (isBuySide(t) ? ' ▲' : ' ▼') + '</button></td><td>' + esc(t.lot || '-') + '</td><td>' + esc(t.entry || '-') + '</td><td>' + (isNaN(mk) ? '-' : fmtPx(t.pair, mk)) + (hasLive ? ' <span class="g" style="font-size:9px">●</span>' : '') + '</td><td>' + esc(t.tp1 || t.tp || '-') + '</td><td>$' + f2(riskOf(t)) + '</td><td>' + durStr(t) + '</td><td class="' + (f === null ? '' : cls(f)) + '">' + floatCell + '</td></tr>';
+      var dur = durStr(t);
+      return '<div class="otd-row">' +
+        '<div class="otd-top">' +
+        '<div class="otd-pair">' +
+        '<button type="button" class="lk-btn otd-sym" data-chart="' + esc(cSym) + '">' + esc(t.pair) + ' <span class="' + (buy ? 'g' : 'l') + '">' + (buy ? '▲' : '▼') + '</span></button>' +
+        '<span class="otd-side ' + (buy ? 'b' : 's') + '">' + (buy ? 'Buy' : 'Sell') + '</span>' +
+        '<span class="otd-sub">' + esc(t.lot || '-') + ' lot · ' + esc(dur) + '</span>' +
+        '</div>' +
+        '<div class="otd-fl ' + (f === null ? '' : cls(f)) + '">' + floatCell + '</div>' +
+        '</div>' +
+        '<div class="otd-grid">' +
+        '<div class="otd-c"><small>Entry</small><b>' + esc(t.entry || '-') + '</b></div>' +
+        '<div class="otd-c"><small>Now</small><b>' + (isNaN(mk) ? '-' : fmtPx(t.pair, mk)) + (hasLive ? ' <span class="g otd-dot">●</span>' : '') + '</b></div>' +
+        '<div class="otd-c"><small>TP</small><b>' + esc(t.tp1 || t.tp || '-') + '</b></div>' +
+        '<div class="otd-c otd-pc-hide"><small>Lot</small><b>' + esc(t.lot || '-') + '</b></div>' +
+        '<div class="otd-c"><small>Risk</small><b>$' + f2(riskOf(t)) + '</b></div>' +
+        '<div class="otd-c otd-pc-hide"><small>Time</small><b>' + esc(dur) + '</b></div>' +
+        '</div></div>';
     }).join('');
 
     var liveStatus = LQS_META.ts ? 'Live quotes synced · tap a pair to view chart' : 'Connecting to live market feed…';
-    el.innerHTML = '<h2>Today · PKT ' + m.td + '</h2><div class="kp">' +
+    var sndBtn = '<button type="button" class="lk-btn" data-hact="snd-toggle" style="margin-left:6px">' + (HIT_SOUND_ON ? '🔔 Sound On' : '🔇 Muted') + '</button>' +
+      '<button type="button" class="lk-btn" data-hact="snd-test" style="margin-left:6px;color:var(--mu)">Test</button>';
+    var nextHtml = '<h2>Today · PKT ' + m.td + '</h2><div class="kp">' +
       T(m.nw, 'New') + T(m.open, 'Open') + T(m.closed, 'Closed') +
       T(m.w, 'Wins', 'g') + T(m.lo, 'Losses', m.lo ? 'l' : '') +
       T(m.closed ? Math.round(m.w / m.closed * 100) + '%' : '-', 'Win rate') +
@@ -249,8 +469,12 @@
       T(f2(m.exp) + '%', 'Open risk') + '</div>' +
       '<div class="n" style="margin-top:6px">Risk taken today: $' + f2(m.dr) + ' (' + f2(m.drp) + '%)</div>' +
       al.map(function (a) { return '<div class="alert' + (a[0] === 'g' ? ' ok' : '') + '" style="margin-top:8px">' + esc(a[1]) + '</div>'; }).join('') +
-      (rows ? '<div class="wrap" style="margin-top:8px"><table><tr><th>Pair</th><th>Lot</th><th>Entry</th><th>Now</th><th>TP</th><th>Risk</th><th>Time</th><th>Float</th></tr>' + rows + '</table></div><div class="n">' + liveStatus + '</div>' : '') +
+      (rows ? '<div class="otd-list">' + rows + '</div><div class="n" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px"><span>' + liveStatus + '</span><span>' + sndBtn + '</span></div>' : '') +
       '<div class="row"><button id="gopen">Open trades</button><button class="alt" data-tab="chart">Live markets</button></div>';
+    if (el._lastHtml !== nextHtml) {
+      el._lastHtml = nextHtml;
+      el.innerHTML = nextHtml;
+    }
   };
 
   function openSummaryHtml(o) {
@@ -274,7 +498,11 @@
     var T = function (v, lbl, c) {
       return '<div class="k"><b class="' + (c || '') + '">' + v + '</b><span>' + lbl + '</span></div>';
     };
-    return '<div class="mh" style="margin-bottom:8px"><h2 style="margin:0">Running trades live P/L</h2><span class="ltag' + (pricedCount ? '' : ' man') + '">' + (pricedCount ? pricedCount + '/' + o.length + ' Live' : 'Syncing') + '</span></div>' +
+    return '<div class="mh" style="margin-bottom:8px"><h2 style="margin:0">Running trades live P/L</h2>' +
+      '<div style="display:flex;align-items:center;gap:8px">' +
+      '<button type="button" class="lk-btn" data-hact="snd-toggle">' + (HIT_SOUND_ON ? '🔔 Sound On' : '🔇 Muted') + '</button>' +
+      '<span class="ltag' + (pricedCount ? '' : ' man') + '">' + (pricedCount ? pricedCount + '/' + o.length + ' Live' : 'Syncing') + '</span>' +
+      '</div></div>' +
       '<div class="kp">' +
       T(o.length, 'Running') +
       T(flTxt, 'Floating P/L', flCls) +
@@ -1352,6 +1580,9 @@
       if (q.mid < last.low) last.low = q.mid;
     }
 
+    // Check TP / SL live hit alerts and play sound/notification if crossed
+    checkTradeTargetAlerts();
+
     // Refresh active UI surfaces without triggering Firestore sv()
     if (ACTIVE_TAB === 'dash') {
       updateHeroLive();
@@ -1865,9 +2096,84 @@
   };
 
   /* ===== Global Delegated Event Handlers ===== */
+  document.addEventListener('pointerdown', ensureAudioCtx, { once: true, passive: true });
   document.addEventListener('click', function (e) {
     var el = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!el) return;
+
+    if (el.dataset.hact) {
+      var hp = el.dataset.hact.split(':');
+      var act = hp[0];
+      if (act === 'snd-toggle') {
+        HIT_SOUND_ON = !HIT_SOUND_ON;
+        try { localStorage.setItem('fxj_snd', HIT_SOUND_ON ? '1' : '0'); } catch (ex) {}
+        if (HIT_SOUND_ON) {
+          playAlertTone('tp');
+          try {
+            if (window.Notification && Notification.permission === 'default') Notification.requestPermission();
+          } catch (ex) {}
+        }
+        oCard();
+        if (ACTIVE_TAB === 'list') updateOpenListInPlace();
+        return;
+      }
+      if (act === 'snd-test') {
+        if (!HIT_SOUND_ON) {
+          HIT_SOUND_ON = true;
+          try { localStorage.setItem('fxj_snd', '1'); } catch (ex) {}
+          oCard();
+          if (ACTIVE_TAB === 'list') updateOpenListInPlace();
+        }
+        playAlertTone('tp');
+        try {
+          if (window.Notification && Notification.permission === 'default') Notification.requestPermission();
+        } catch (ex) {}
+        return;
+      }
+      if (act === 'dismiss') {
+        var dKey = hp.slice(1).join(':');
+        HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== dKey; });
+        renderHitBar();
+        return;
+      }
+      if (act === 'be') {
+        var bId = +hp[1];
+        var bKey = hp.slice(2).join(':');
+        opAct('be:' + bId);
+        HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== bKey; });
+        renderHitBar();
+        return;
+      }
+      if (act === 'tp1' || act === 'tp2') {
+        var pId = +hp[1];
+        var pKey = hp.slice(2).join(':');
+        HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== pKey; });
+        renderHitBar();
+        opAct(act + ':' + pId);
+        return;
+      }
+      if (act === 'close') {
+        var cId = +hp[1];
+        var cOut = hp[2] || '';
+        var cPx = hp[3] || '';
+        var cKey = hp.slice(4).join(':');
+        HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== cKey; });
+        renderHitBar();
+        opAct('close:' + cId);
+        var tr = findOpen(cId);
+        if (tr) {
+          if (cPx && $('cl_px')) {
+            $('cl_px').value = cPx;
+            calcCloseEst(tr);
+          }
+          if (cOut) {
+            var otBtn = document.querySelector('#md [data-ot="' + cOut + '"]');
+            if (otBtn && otBtn.click) otBtn.click();
+          }
+        }
+        return;
+      }
+    }
 
     if (el.dataset.chart) {
       var targetSym = canonPair(el.dataset.chart);
