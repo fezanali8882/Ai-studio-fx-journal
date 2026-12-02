@@ -18,10 +18,16 @@
   var HIT_SOUND_ON = true;
   var HIT_SEEN = {};
   var HIT_QUEUE = [];
+  var PRICE_ALERT_KEY = 'fxj_palerts_v1';
+  var PRICE_ALERTS = [];
+  var PA_COND = 'auto';
+  var PA_SEQ = 1;
   try {
     HIT_SOUND_ON = localStorage.getItem('fxj_snd') !== '0';
     var savedHits = JSON.parse(localStorage.getItem('fxj_hits_v1') || '{}');
     if (savedHits && typeof savedHits === 'object') HIT_SEEN = savedHits;
+    var savedPa = JSON.parse(localStorage.getItem(PRICE_ALERT_KEY) || '[]');
+    if (Array.isArray(savedPa)) PRICE_ALERTS = savedPa.filter(function (a) { return a && isFinite(Number(a.target)) && a.sym; });
   } catch (e) {}
 
   var API_BASE = (window.FXJ_API_BASE || '').replace(/\/+$/, '');
@@ -55,7 +61,9 @@
       var now = ctx.currentTime;
       var notes = kind === 'sl'
         ? [[392, 0, 0.14, 'triangle'], [293.66, 0.16, 0.24, 'triangle']]
-        : [[587.33, 0, 0.11, 'sine'], [783.99, 0.12, 0.12, 'sine'], [1046.5, 0.25, 0.22, 'sine']];
+        : kind === 'price'
+          ? [[880, 0, 0.11, 'sine'], [1174.66, 0.13, 0.22, 'sine'], [1318.51, 0.28, 0.22, 'sine']]
+          : [[587.33, 0, 0.11, 'sine'], [783.99, 0.12, 0.12, 'sine'], [1046.5, 0.25, 0.22, 'sine']];
       notes.forEach(function (n) {
         var osc = ctx.createOscillator();
         var gain = ctx.createGain();
@@ -82,6 +90,119 @@
     } catch (e) {}
   }
 
+  function sanitizeAlertItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var sym = canonPair(raw.sym || '');
+    var target = numVal(raw.target);
+    if (!sym || !INST_META[sym] || !isFinite(target) || target <= 0) return null;
+    var cond = raw.cond === 'below' ? 'below' : 'above';
+    return {
+      id: raw.id || (Date.now() + (PA_SEQ++)),
+      sym: sym,
+      cond: cond,
+      target: target,
+      targetStr: raw.targetStr || fmtPx(sym, target),
+      note: String(raw.note || '').slice(0, 60),
+      active: raw.active !== false,
+      createdAt: Number(raw.createdAt) || Date.now(),
+      triggeredAt: raw.triggeredAt ? Number(raw.triggeredAt) : null,
+      triggeredPx: raw.triggeredPx ? String(raw.triggeredPx) : ''
+    };
+  }
+
+  function mergeCloudPriceAlerts() {
+    var byId = {};
+    var order = [];
+    var pushItem = function (raw) {
+      var item = sanitizeAlertItem(raw);
+      if (!item) return;
+      if (!byId[item.id]) {
+        byId[item.id] = item;
+        order.push(item.id);
+      } else if (!item.active && byId[item.id].active) {
+        byId[item.id] = item;
+      }
+    };
+    PRICE_ALERTS.forEach(pushItem);
+    if (typeof R === 'object' && R && Array.isArray(R.priceAlerts)) {
+      R.priceAlerts.forEach(pushItem);
+    }
+    PRICE_ALERTS = order.map(function (id) { return byId[id]; }).slice(0, 50);
+  }
+
+  function getPriceAlerts() {
+    if (!PRICE_ALERTS.length && typeof R === 'object' && R && Array.isArray(R.priceAlerts) && R.priceAlerts.length) {
+      mergeCloudPriceAlerts();
+    }
+    return PRICE_ALERTS;
+  }
+
+  function savePriceAlerts(list, syncCloud) {
+    PRICE_ALERTS = (list || []).map(sanitizeAlertItem).filter(Boolean).slice(0, 50);
+    try {
+      localStorage.setItem(PRICE_ALERT_KEY, JSON.stringify(PRICE_ALERTS));
+    } catch (e) {}
+    if (typeof R === 'object' && R) {
+      R.priceAlerts = PRICE_ALERTS.slice();
+      if (syncCloud && typeof sv === 'function') sv();
+    }
+  }
+
+  function checkPriceAlerts() {
+    var alerts = getPriceAlerts();
+    if (!alerts.length) return;
+    var changed = false;
+    var fired = false;
+
+    alerts.forEach(function (a) {
+      if (!a.active) return;
+      var q = LQ[a.sym];
+      if (!q || !isFinite(q.mid)) return;
+      var crossed = a.cond === 'above' ? (q.mid >= a.target) : (q.mid <= a.target);
+      if (!crossed) return;
+
+      a.active = false;
+      a.triggeredAt = Date.now();
+      a.triggeredPx = fmtPx(a.sym, q.mid);
+      changed = true;
+      fired = true;
+
+      var paKey = 'pa:' + a.id;
+      HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== paKey; });
+      HIT_QUEUE.unshift({
+        key: paKey,
+        id: a.id,
+        sym: a.sym,
+        pair: a.sym,
+        cond: a.cond,
+        kind: 'price',
+        label: (a.cond === 'above' ? '▲ Above ' : '▼ Below ') + a.targetStr,
+        note: a.note || '',
+        targetStr: a.targetStr,
+        livePxStr: a.triggeredPx
+      });
+
+      try {
+        if (window.Notification && Notification.permission === 'granted') {
+          new Notification('FX Journal · ' + a.sym + ' Price Alert', {
+            body: (a.cond === 'above' ? 'Above ' : 'Below ') + a.targetStr + ' · Live ' + a.triggeredPx + (a.note ? ' · ' + a.note : '')
+          });
+        }
+      } catch (e) {}
+    });
+
+    if (changed) {
+      savePriceAlerts(alerts, true);
+      if (ACTIVE_TAB === 'chart' && $('ch-alerts')) updateChartCardInPlace(false);
+      if (ACTIVE_TAB === 'dash') oCard();
+      if ($('pa_list')) renderPriceAlertModalList();
+    }
+    if (fired) {
+      playAlertTone('price');
+      renderHitBar();
+    }
+  }
+
   function renderHitBar() {
     var bar = $('fx-hit-bar');
     if (!HIT_QUEUE.length) {
@@ -95,6 +216,22 @@
     }
     if (!bar) return;
     bar.innerHTML = HIT_QUEUE.slice(0, 3).map(function (h) {
+      if (h.kind === 'price') {
+        var isAbove = h.cond === 'above';
+        return '<div class="hit-card price">' +
+          '<div class="hit-top">' +
+          '<div class="hit-ttl"><span>🔔 ' + esc(h.sym) + '</span><span class="pill ' + (isAbove ? 'pg' : 'pr') + '">' + esc(h.label) + '</span></div>' +
+          '<button type="button" class="hit-x" data-hact="dismiss:' + esc(h.key) + '" aria-label="Dismiss">✕</button>' +
+          '</div>' +
+          '<div class="hit-msg">Target <b>' + esc(h.targetStr) + '</b> · Live <b>' + esc(h.livePxStr) + '</b>' + (h.note ? ' · <b>' + esc(h.note) + '</b>' : '') + '</div>' +
+          '<div class="hit-act">' +
+          '<button type="button" data-hact="pa-chart:' + esc(h.sym) + ':' + esc(h.key) + '">View Chart</button>' +
+          '<button type="button" class="alt" data-hact="pa-trade:' + esc(h.sym) + ':Buy:' + esc(h.key) + '" style="color:var(--g)">Buy</button>' +
+          '<button type="button" class="alt" data-hact="pa-trade:' + esc(h.sym) + ':Sell:' + esc(h.key) + '" style="color:var(--r)">Sell</button>' +
+          '<button type="button" class="alt" data-hact="dismiss:' + esc(h.key) + '">OK</button>' +
+          '</div></div>';
+      }
+
       var isSl = h.kind === 'sl' || h.kind === 'be';
       var badgeCls = isSl ? 'pr' : 'pg';
       var flStr = h.floatPl == null ? '' : ' · Float <b class="' + cls(h.floatPl) + '">' + sgn(h.floatPl) + '</b>';
@@ -126,8 +263,13 @@
     var openIds = {};
     open.forEach(function (t) { openIds[t.id] = t; });
 
-    // Remove alerts for trades that were closed/deleted and refresh live P/L on remaining alerts
+    // Remove alerts for trades that were closed/deleted and refresh live P/L on remaining alerts (preserve price alerts)
     HIT_QUEUE = HIT_QUEUE.filter(function (h) {
+      if (h.kind === 'price') {
+        var pq = LQ[h.sym];
+        if (pq && isFinite(pq.mid)) h.livePxStr = fmtPx(h.sym, pq.mid);
+        return true;
+      }
       var t = openIds[h.id];
       if (!t) return false;
       var q = liveQuoteOf(t.pair);
@@ -460,6 +602,13 @@
     var liveStatus = LQS_META.ts ? 'Live quotes synced · tap a pair to view chart' : 'Connecting to live market feed…';
     var sndBtn = '<button type="button" class="lk-btn" data-hact="snd-toggle" style="margin-left:6px">' + (HIT_SOUND_ON ? '🔔 Sound On' : '🔇 Muted') + '</button>' +
       '<button type="button" class="lk-btn" data-hact="snd-test" style="margin-left:6px;color:var(--mu)">Test</button>';
+    var actAlerts = getPriceAlerts().filter(function (a) { return a.active; });
+    var paPreview = actAlerts.length
+      ? '<div class="n" style="margin-top:6px">🔔 <b>' + actAlerts.length + '</b> active alert' + (actAlerts.length > 1 ? 's' : '') + ': ' +
+        actAlerts.slice(0, 2).map(function (a) { return esc(a.sym) + ' ' + (a.cond === 'above' ? '▲' : '▼') + ' ' + esc(a.targetStr); }).join(' · ') +
+        (actAlerts.length > 2 ? ' +' + (actAlerts.length - 2) : '') +
+        ' <button type="button" class="lk-btn" data-pa-open="CURRENT" style="margin-left:4px">Manage</button></div>'
+      : '';
     var nextHtml = '<h2>Today · PKT ' + m.td + '</h2><div class="kp">' +
       T(m.nw, 'New') + T(m.open, 'Open') + T(m.closed, 'Closed') +
       T(m.w, 'Wins', 'g') + T(m.lo, 'Losses', m.lo ? 'l' : '') +
@@ -470,7 +619,8 @@
       '<div class="n" style="margin-top:6px">Risk taken today: $' + f2(m.dr) + ' (' + f2(m.drp) + '%)</div>' +
       al.map(function (a) { return '<div class="alert' + (a[0] === 'g' ? ' ok' : '') + '" style="margin-top:8px">' + esc(a[1]) + '</div>'; }).join('') +
       (rows ? '<div class="otd-list">' + rows + '</div><div class="n" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px"><span>' + liveStatus + '</span><span>' + sndBtn + '</span></div>' : '') +
-      '<div class="row"><button id="gopen">Open trades</button><button class="alt" data-tab="chart">Live markets</button></div>';
+      paPreview +
+      '<div class="row"><button id="gopen">Open trades</button><button class="alt" data-tab="chart">Live markets</button><button type="button" class="alt" data-pa-open="CURRENT">🔔 Alerts' + (actAlerts.length ? ' (' + actAlerts.length + ')' : '') + '</button></div>';
     if (el._lastHtml !== nextHtml) {
       el._lastHtml = nextHtml;
       el.innerHTML = nextHtml;
@@ -829,6 +979,7 @@
       '</div>' +
       '<div class="lq-act">' +
       '<button type="button" class="ch sm" id="lq-fill-entry">Fill Entry</button>' +
+      '<button type="button" class="ch sm" data-pa-open="' + esc(sym) + '">🔔 Alert</button>' +
       '<button type="button" class="ch sm" data-chart="' + esc(sym) + '">View Chart</button>' +
       '</div>';
   }
@@ -1334,6 +1485,184 @@
       '</table>';
   }
 
+  function chartAlertsHtml(sym) {
+    var all = getPriceAlerts();
+    var activeAll = all.filter(function (a) { return a.active; });
+    var onSym = activeAll.filter(function (a) { return a.sym === sym; });
+    if (!onSym.length && !activeAll.length) return '';
+    return onSym.map(function (a) {
+      return '<span class="ch sm on" style="display:inline-flex;align-items:center;gap:6px">' +
+        '<button type="button" class="lk-btn" data-pa-open="' + esc(sym) + '" style="color:inherit;font-size:inherit">' +
+        '🔔 ' + (a.cond === 'above' ? '▲' : '▼') + ' ' + esc(a.targetStr) + (a.note ? ' · ' + esc(a.note) : '') +
+        '</button>' +
+        '<button type="button" class="lk-btn" data-padel-inline="' + a.id + '" style="color:var(--act);font-size:12px;line-height:1" aria-label="Delete alert">✕</button>' +
+        '</span>';
+    }).join('') +
+      '<button type="button" class="ch sm" data-pa-open="' + esc(sym) + '">🔔 Manage (' + activeAll.length + ')</button>';
+  }
+
+  function updatePaModalLive() {
+    var symEl = $('pa_sym');
+    var qEl = $('pa_qline');
+    if (!symEl || !qEl) return;
+    var sym = canonPair(symEl.value);
+    var q = LQ[sym];
+    if (q) {
+      qEl.innerHTML = '<span class="ltag">Live</span> Bid <b>' + fmtPx(sym, q.bid) + '</b> · Ask <b>' + fmtPx(sym, q.ask) + '</b> · Mid <b>' + fmtPx(sym, q.mid) + '</b>';
+    } else {
+      qEl.textContent = 'Syncing live quote for ' + sym + '…';
+    }
+    var hintEl = $('pa_hint');
+    var pxEl = $('pa_px');
+    if (!hintEl || !pxEl) return;
+    var val = numVal(pxEl.value);
+    if (!isFinite(val) || val <= 0) {
+      hintEl.textContent = q ? 'Enter a price above or below ' + fmtPx(sym, q.mid) + '.' : 'Enter your target price level.';
+      return;
+    }
+    var resolved = PA_COND === 'auto' ? (q && val < q.mid ? 'below' : 'above') : PA_COND;
+    var diff = q ? Math.abs(val - q.mid) : NaN;
+    var pips = isFinite(diff) ? Math.round((diff / pipSizeOf(sym)) * 10) / 10 : NaN;
+    hintEl.innerHTML = 'Triggers when <b>' + esc(sym) + '</b> goes <b>' + (resolved === 'above' ? '▲ Above >=' : '▼ Below <=') + ' ' + esc(fmtPx(sym, val)) + '</b>' +
+      (isFinite(pips) ? ' (' + pips + ' pips away)' : '') + '.';
+  }
+
+  function renderPriceAlertModalList() {
+    var box = $('pa_list');
+    if (!box) return;
+    var alerts = getPriceAlerts().slice().sort(function (a, b) {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      return (b.triggeredAt || b.createdAt || 0) - (a.triggeredAt || a.createdAt || 0);
+    });
+    if (!alerts.length) {
+      box.innerHTML = '<div class="n">No price alerts saved yet. Set a target above and you will hear a chime + notification when price crosses it.</div>';
+      return;
+    }
+    box.innerHTML = alerts.map(function (a) {
+      var q = LQ[a.sym];
+      var sub = '';
+      if (a.active) {
+        if (q && isFinite(q.mid)) {
+          var pips = Math.round((Math.abs(a.target - q.mid) / pipSizeOf(a.sym)) * 10) / 10;
+          sub = 'Live ' + fmtPx(a.sym, q.mid) + ' · ' + pips + ' away';
+        } else {
+          sub = 'Watching live feed…';
+        }
+      } else {
+        sub = 'Hit @ ' + (a.triggeredPx || a.targetStr);
+      }
+      return '<div class="pa-row">' +
+        '<div style="min-width:0">' +
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+        '<b>' + esc(a.sym) + '</b>' +
+        '<span class="pill ' + (a.cond === 'above' ? 'pg' : 'pr') + '">' + (a.cond === 'above' ? '▲ >= ' : '▼ <= ') + esc(a.targetStr) + '</span>' +
+        '<span class="pill ' + (a.active ? '' : 'am') + '">' + (a.active ? 'Active' : 'Triggered') + '</span>' +
+        '</div>' +
+        '<div class="n" style="margin:3px 0 0">' + esc(sub) + (a.note ? ' · <b>' + esc(a.note) + '</b>' : '') + '</div>' +
+        '</div>' +
+        '<div style="display:flex;align-items:center;gap:5px;flex:none">' +
+        (!a.active ? '<button type="button" class="ch sm" data-parearm="' + a.id + '">Re-arm</button>' : '') +
+        '<button type="button" class="ch sm" data-pachart="' + esc(a.sym) + '">Chart</button>' +
+        '<button type="button" class="ch sm" data-padel="' + a.id + '" style="color:var(--r)">✕</button>' +
+        '</div></div>';
+    }).join('');
+  }
+
+  function openPriceAlertModal(prefSym) {
+    var sym = canonPair(prefSym || CHART.sym || 'XAUUSD');
+    if (!INST_META[sym]) sym = CHART.sym || 'XAUUSD';
+    PA_COND = 'auto';
+    var opts = ALL_SYMBOLS.map(function (s) {
+      return '<option value="' + esc(s) + '"' + (s === sym ? ' selected' : '') + '>' + esc(s) + ' · ' + esc(INST_META[s].name) + '</option>';
+    }).join('');
+    modal(
+      '<h2>🔔 Custom price alerts</h2>' +
+      '<label>Instrument</label>' +
+      '<select id="pa_sym">' + opts + '</select>' +
+      '<div id="pa_qline" class="n" style="margin:7px 0"></div>' +
+      '<label>Condition</label>' +
+      '<div class="chs" style="margin-bottom:8px">' +
+      '<button type="button" class="ch sm on" data-pacond="auto">Auto (vs live)</button>' +
+      '<button type="button" class="ch sm" data-pacond="above">▲ Above >=</button>' +
+      '<button type="button" class="ch sm" data-pacond="below">▼ Below <=</button>' +
+      '</div>' +
+      '<div class="grid">' +
+      '<div><label>Target price</label><input id="pa_px" type="number" step="any" inputmode="decimal" placeholder="Enter level…"></div>' +
+      '<div><label>Note (optional)</label><input id="pa_note" placeholder="e.g. OB Entry, Sweep"></div>' +
+      '</div>' +
+      '<div id="pa_hint" class="n" style="margin-top:6px"></div>' +
+      '<div id="pa_msg" class="msg l"></div>' +
+      '<div class="row"><button type="button" id="pa_save" style="flex:1">Set price alert</button><button type="button" class="alt" id="m_sc">Close</button></div>' +
+      '<div class="sec" style="margin-top:14px">Saved alerts</div>' +
+      '<div id="pa_list" class="pa-list"></div>'
+    );
+    updatePaModalLive();
+    renderPriceAlertModalList();
+    if (!LQ[sym]) fetchLiveQuotes([sym]);
+    setTimeout(function () {
+      if ($('pa_px')) $('pa_px').focus();
+    }, 40);
+  }
+
+  function savePriceAlertFromModal() {
+    var symEl = $('pa_sym');
+    var pxEl = $('pa_px');
+    var noteEl = $('pa_note');
+    var msgEl = $('pa_msg');
+    if (!symEl || !pxEl) return;
+    var sym = canonPair(symEl.value);
+    var target = numVal(pxEl.value);
+    if (!INST_META[sym]) {
+      if (msgEl) { msgEl.className = 'msg l'; msgEl.textContent = 'Select a valid market symbol.'; }
+      return;
+    }
+    if (!isFinite(target) || target <= 0) {
+      if (msgEl) { msgEl.className = 'msg l'; msgEl.textContent = 'Enter a valid target price.'; }
+      return;
+    }
+    var q = LQ[sym];
+    if (PA_COND === 'auto' && q && Math.abs(target - q.mid) < pipSizeOf(sym) * 0.05) {
+      if (msgEl) { msgEl.className = 'msg l'; msgEl.textContent = 'Enter a price clearly above or below current market (' + fmtPx(sym, q.mid) + ').'; }
+      return;
+    }
+    var cond = PA_COND === 'auto' ? (q && target < q.mid ? 'below' : 'above') : PA_COND;
+    var alerts = getPriceAlerts().slice();
+    alerts.unshift({
+      id: Date.now() + (PA_SEQ++),
+      sym: sym,
+      cond: cond,
+      target: target,
+      targetStr: fmtPx(sym, target),
+      note: (noteEl && noteEl.value || '').trim().slice(0, 60),
+      active: true,
+      createdAt: Date.now(),
+      triggeredAt: null,
+      triggeredPx: ''
+    });
+    savePriceAlerts(alerts, true);
+
+    ensureAudioCtx();
+    if (!HIT_SOUND_ON) {
+      HIT_SOUND_ON = true;
+      try { localStorage.setItem('fxj_snd', '1'); } catch (e) {}
+    }
+    try {
+      if (window.Notification && Notification.permission === 'default') Notification.requestPermission();
+    } catch (e) {}
+
+    pxEl.value = '';
+    if (noteEl) noteEl.value = '';
+    if (msgEl) {
+      msgEl.className = 'msg g';
+      msgEl.textContent = 'Alert set: ' + sym + ' ' + (cond === 'above' ? 'above ' : 'below ') + fmtPx(sym, target) + '.';
+    }
+    updatePaModalLive();
+    renderPriceAlertModalList();
+    if (ACTIVE_TAB === 'chart' && $('ch-alerts')) updateChartCardInPlace(false);
+    if (ACTIVE_TAB === 'dash') oCard();
+    fetchLiveQuotes([sym]);
+  }
+
   function setHtmlIfChanged(el, html) {
     if (!el || el._lastHtml === html) return;
     el._lastHtml = html;
@@ -1370,6 +1699,18 @@
       } else {
         wrap.innerHTML = buildCandleSvg(sym, bars, q);
       }
+    }
+    var paBtn = $('ch-pa-btn');
+    if (paBtn) {
+      var symPaCnt = getPriceAlerts().filter(function (a) { return a.active && a.sym === sym; }).length;
+      paBtn.textContent = symPaCnt ? '🔔 Alert (' + symPaCnt + ')' : '🔔 Alert';
+      paBtn.classList.toggle('on', symPaCnt > 0);
+    }
+    var alBox = $('ch-alerts');
+    if (alBox) {
+      var alHtml = chartAlertsHtml(sym);
+      alBox.classList.toggle('hide', !alHtml);
+      setHtmlIfChanged(alBox, alHtml);
     }
     setHtmlIfChanged($('ch-exec'), chartExecHtml(sym, q));
   }
@@ -1496,16 +1837,21 @@
     var openFlOnSym = openOnSym.reduce(function (acc, t) { var f = floatOf(t); return acc + (f || 0); }, 0);
 
     var tfs = ['1m', '5m', '15m', '1h', '4h', '1d'];
+    var symPaCnt = getPriceAlerts().filter(function (a) { return a.active && a.sym === sym; }).length;
+    var chAlHtml = chartAlertsHtml(sym);
     var chartCard = '<div class="card">' +
       '<div class="c-bar">' +
       '<div><div id="ch-head" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + chartHeaderHtml(sym, meta, q, openOnSym, openFlOnSym) + '</div></div>' +
       '<div class="chs">' + tfs.map(function (tf) {
         return '<button type="button" class="ch sm' + (CHART.tf === tf ? ' on' : '') + '" data-ctf="' + tf + '">' + tf.toUpperCase() + '</button>';
-      }).join('') + '<button type="button" class="ch sm" id="c-ref" title="Refresh chart">↻</button></div>' +
+      }).join('') +
+      '<button type="button" class="ch sm' + (symPaCnt ? ' on' : '') + '" id="ch-pa-btn" data-pa-open="CHART">' + (symPaCnt ? '🔔 Alert (' + symPaCnt + ')' : '🔔 Alert') + '</button>' +
+      '<button type="button" class="ch sm" id="c-ref" title="Refresh chart">↻</button></div>' +
       '</div>' +
       '<div id="ch-px" class="c-px">' + chartPxHtml(sym, q, activeBar) + '</div>' +
       '<div id="ch-ohlc" class="n" style="min-height:18px;font-variant-numeric:tabular-nums">' + ohlcSummaryHtml(sym, activeBar) + '</div>' +
       '<div class="cwrap" id="ch-cwrap">' + buildCandleSvg(sym, bars, q) + '</div>' +
+      '<div id="ch-alerts" class="chs' + (chAlHtml ? '' : ' hide') + '" style="margin-top:8px">' + chAlHtml + '</div>' +
       '<div class="c-exec" id="ch-exec">' + chartExecHtml(sym, q) + '</div>' +
       '<div class="n" style="margin-top:7px">Tap Buy or Sell to open the trade ticket pre-filled with the live market price.</div>' +
       '</div>';
@@ -1580,8 +1926,13 @@
       if (q.mid < last.low) last.low = q.mid;
     }
 
-    // Check TP / SL live hit alerts and play sound/notification if crossed
+    // Check TP / SL live hit alerts and custom price alerts
     checkTradeTargetAlerts();
+    checkPriceAlerts();
+    if ($('pa_sym')) {
+      updatePaModalLive();
+      renderPriceAlertModalList();
+    }
 
     // Refresh active UI surfaces without triggering Firestore sv()
     if (ACTIVE_TAB === 'dash') {
@@ -1722,6 +2073,9 @@
     (S.open || []).forEach(function (t) {
       var c = canonPair(t.pair);
       if (INST_META[c]) syms[c] = 1;
+    });
+    getPriceAlerts().forEach(function (a) {
+      if (a.active && INST_META[a.sym]) syms[a.sym] = 1;
     });
     if (CHART.sym && INST_META[CHART.sym]) syms[CHART.sym] = 1;
     if ($('pair') && $('pair').value) {
@@ -2073,6 +2427,7 @@
   var origAll = window.all;
   var lastAutoOpenFetch = '';
   window.all = function () {
+    mergeCloudPriceAlerts();
     if ((S.open || []).length > 0 && $('tv') && !window.__fxUserPickedClosed) {
       $('tv').value = 'open';
       chips();
@@ -2080,6 +2435,9 @@
     origAll();
     updateHeroLive();
     var miss = missingOpenSymbols();
+    getPriceAlerts().forEach(function (a) {
+      if (a.active && INST_META[a.sym] && !LQ[a.sym] && miss.indexOf(a.sym) < 0) miss.push(a.sym);
+    });
     if (miss.length) {
       var key = miss.join(',');
       if (key !== lastAutoOpenFetch) {
@@ -2152,6 +2510,24 @@
         opAct(act + ':' + pId);
         return;
       }
+      if (act === 'pa-chart') {
+        var paSym = hp[1];
+        var paKey1 = hp.slice(2).join(':');
+        HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== paKey1; });
+        renderHitBar();
+        if (paSym) selectChartSymbol(paSym);
+        tab('chart');
+        return;
+      }
+      if (act === 'pa-trade') {
+        var ptSym = hp[1];
+        var ptSide = hp[2] || 'Buy';
+        var ptKey = hp.slice(3).join(':');
+        HIT_QUEUE = HIT_QUEUE.filter(function (x) { return x.key !== ptKey; });
+        renderHitBar();
+        if (ptSym) openChartTrade(ptSym, ptSide);
+        return;
+      }
       if (act === 'close') {
         var cId = +hp[1];
         var cOut = hp[2] || '';
@@ -2173,6 +2549,78 @@
         }
         return;
       }
+    }
+
+    if (el.dataset.paOpen) {
+      var targetPa = el.dataset.paOpen;
+      if (targetPa === 'CHART') targetPa = CHART.sym;
+      else if (targetPa === 'PAIR') targetPa = canonPair($('pair') && $('pair').value) || CHART.sym;
+      else if (targetPa === 'CURRENT') {
+        var actOne = getPriceAlerts().filter(function (a) { return a.active; })[0];
+        targetPa = (S.open && S.open[0] && canonPair(S.open[0].pair)) || (actOne && actOne.sym) || CHART.sym;
+      }
+      openPriceAlertModal(targetPa);
+      return;
+    }
+    if (el.dataset.pacond) {
+      PA_COND = el.dataset.pacond;
+      Array.prototype.forEach.call(document.querySelectorAll('[data-pacond]'), function (b) {
+        b.classList.toggle('on', b.dataset.pacond === PA_COND);
+      });
+      updatePaModalLive();
+      return;
+    }
+    if (el.id === 'pa_save') {
+      savePriceAlertFromModal();
+      return;
+    }
+    if (el.dataset.parearm) {
+      var rId = +el.dataset.parearm;
+      var rAlerts = getPriceAlerts().slice();
+      var rItem = rAlerts.filter(function (a) { return a.id === rId; })[0];
+      if (rItem) {
+        var rq = LQ[rItem.sym];
+        if (rq && (rItem.cond === 'above' ? rq.mid >= rItem.target : rq.mid <= rItem.target)) {
+          if ($('pa_sym')) $('pa_sym').value = rItem.sym;
+          if ($('pa_px')) $('pa_px').value = rItem.targetStr;
+          if ($('pa_note')) $('pa_note').value = rItem.note || '';
+          PA_COND = rItem.cond;
+          Array.prototype.forEach.call(document.querySelectorAll('[data-pacond]'), function (b) {
+            b.classList.toggle('on', b.dataset.pacond === PA_COND);
+          });
+          if ($('pa_msg')) {
+            $('pa_msg').className = 'msg l';
+            $('pa_msg').textContent = 'Price is already past ' + rItem.targetStr + ' — adjust target price or switch Above/Below.';
+          }
+          updatePaModalLive();
+        } else {
+          rItem.active = true;
+          rItem.triggeredAt = null;
+          rItem.triggeredPx = '';
+          savePriceAlerts(rAlerts, true);
+          renderPriceAlertModalList();
+          if (ACTIVE_TAB === 'chart' && $('ch-alerts')) updateChartCardInPlace(false);
+          if (ACTIVE_TAB === 'dash') oCard();
+          fetchLiveQuotes([rItem.sym]);
+        }
+      }
+      return;
+    }
+    if (el.dataset.padel || el.dataset.padelInline) {
+      var delPaId = +(el.dataset.padel || el.dataset.padelInline);
+      var left = getPriceAlerts().filter(function (a) { return a.id !== delPaId; });
+      savePriceAlerts(left, true);
+      if ($('pa_list')) renderPriceAlertModalList();
+      if (ACTIVE_TAB === 'chart' && $('ch-alerts')) updateChartCardInPlace(false);
+      if (ACTIVE_TAB === 'dash') oCard();
+      return;
+    }
+    if (el.dataset.pachart) {
+      var goSym = canonPair(el.dataset.pachart);
+      closeM();
+      if (INST_META[goSym]) selectChartSymbol(goSym);
+      tab('chart');
+      return;
     }
 
     if (el.dataset.chart) {
@@ -2275,12 +2723,24 @@
     if (!t) return;
     if (t.id === 'pair') {
       renderPairLive();
+    } else if (t.id === 'pa_px') {
+      updatePaModalLive();
     } else if (t.id === 'mkt-q') {
       MKT_Q = t.value;
       if ($('ch-tbl')) updateMarketTableRowsInPlace();
       else renderChartView();
     } else if (t.id === 'cl_px' && CM) {
       calcCloseEst(findOpen(CM.id));
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t) return;
+    if (t.id === 'pa_sym') {
+      var cSym = canonPair(t.value);
+      updatePaModalLive();
+      if (cSym && !LQ[cSym]) fetchLiveQuotes([cSym]);
     }
   });
 
