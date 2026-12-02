@@ -14,6 +14,13 @@
   var NEWS_TIMER = null;
   var ALL_QUOTES_TS = 0;
   var QUOTES_IN_FLIGHT = false;
+  var TV_LAST = {};
+  var WS_BN = null;
+  var WS_KR = null;
+  var WS_BN_RETRY = 0;
+  var WS_KR_RETRY = 0;
+  var WS_BUF = {};
+  var WS_FLUSH_TMR = null;
   var HIT_AUDIO_CTX = null;
   var HIT_SOUND_ON = true;
   var HIT_SEEN = {};
@@ -37,6 +44,16 @@
   );
   function apiUrl(path) {
     return (API_BASE ? API_BASE : '.') + path;
+  }
+
+  function fetchWithTimeout(url, opts, ms) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms || 4500) : null;
+    var cfg = Object.assign({ cache: 'no-store' }, opts || {});
+    if (ctrl) cfg.signal = ctrl.signal;
+    return fetch(url, cfg).finally(function () {
+      if (timer) clearTimeout(timer);
+    });
   }
 
   function ensureAudioCtx() {
@@ -1953,18 +1970,136 @@
     }
   }
 
+  function queueWsQuote(sym, q) {
+    if (!q) return;
+    var prev = LQ[sym];
+    if (prev) {
+      if (!q.changePct && prev.changePct) q.changePct = prev.changePct;
+      if (q.high === q.mid && prev.high != null) q.high = Math.max(prev.high, q.mid);
+      if (q.low === q.mid && prev.low != null) q.low = Math.min(prev.low, q.mid);
+    }
+    q._wsTs = Date.now();
+    WS_BUF[sym] = q;
+    if (WS_FLUSH_TMR) return;
+    WS_FLUSH_TMR = setTimeout(function () {
+      WS_FLUSH_TMR = null;
+      var batch = WS_BUF;
+      WS_BUF = {};
+      if (typeof document === 'undefined' || !document.hidden) {
+        applyQuotesMap(batch);
+      }
+    }, 750);
+  }
+
+  function ensureStaticStreams() {
+    if (!STATIC_MODE || typeof WebSocket === 'undefined') return;
+
+    // 1. Binance Spot BookTicker WebSocket (BTCUSD & ETHUSD sub-second updates)
+    if (!WS_BN || WS_BN.readyState === 2 || WS_BN.readyState === 3) {
+      try {
+        WS_BN = new WebSocket('wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker');
+        WS_BN.onopen = function () { WS_BN_RETRY = 0; };
+        WS_BN.onmessage = function (ev) {
+          try {
+            var msg = JSON.parse(ev.data);
+            var d = msg && msg.data;
+            if (!d || !d.s) return;
+            var sym = d.s === 'BTCUSDT' ? 'BTCUSD' : (d.s === 'ETHUSDT' ? 'ETHUSD' : '');
+            if (!sym) return;
+            var b = parseFloat(d.b);
+            var a = parseFloat(d.a);
+            if (!(b > 0) || !(a > 0)) return;
+            queueWsQuote(sym, buildStaticQuote(sym, (b + a) / 2, b, a, null, null, null, 'Binance WS'));
+          } catch (e) {}
+        };
+        WS_BN.onerror = function () {};
+        WS_BN.onclose = function () {
+          WS_BN = null;
+          if (STATIC_MODE && WS_BN_RETRY < 8 && (typeof document === 'undefined' || !document.hidden)) {
+            WS_BN_RETRY++;
+            setTimeout(ensureStaticStreams, Math.min(20000, 2000 * WS_BN_RETRY));
+          }
+        };
+      } catch (e) {}
+    }
+
+    // 2. Kraken v2 Ticker WebSocket (Tight-spread major FX live BBO updates)
+    if (!WS_KR || WS_KR.readyState === 2 || WS_KR.readyState === 3) {
+      var krPairs = {
+        'EUR/USD': 'EURUSD',
+        'GBP/USD': 'GBPUSD',
+        'AUD/USD': 'AUDUSD',
+        'USD/CAD': 'USDCAD',
+        'USD/CHF': 'USDCHF',
+        'EUR/GBP': 'EURGBP'
+      };
+      try {
+        WS_KR = new WebSocket('wss://ws.kraken.com/v2');
+        WS_KR.onopen = function () {
+          WS_KR_RETRY = 0;
+          try {
+            WS_KR.send(JSON.stringify({
+              method: 'subscribe',
+              params: {
+                channel: 'ticker',
+                event_trigger: 'bbo',
+                symbol: Object.keys(krPairs)
+              }
+            }));
+          } catch (e) {}
+        };
+        WS_KR.onmessage = function (ev) {
+          try {
+            var msg = JSON.parse(ev.data);
+            if (msg && msg.channel === 'ticker' && Array.isArray(msg.data)) {
+              msg.data.forEach(function (d) {
+                var sym = krPairs[d && d.symbol];
+                if (!sym) return;
+                var b = Number(d.bid);
+                var a = Number(d.ask);
+                var pip = pipSizeOf(sym);
+                if (!(b > 0) || !(a > b) || (a - b) > pip * 15) return;
+                var prev = LQ[sym];
+                queueWsQuote(sym, buildStaticQuote(
+                  sym,
+                  (b + a) / 2,
+                  b,
+                  a,
+                  d.change_pct != null ? d.change_pct : (prev ? prev.changePct : 0),
+                  d.high != null ? d.high : (prev ? prev.high : null),
+                  d.low != null ? d.low : (prev ? prev.low : null),
+                  'Kraken WS'
+                ));
+              });
+            }
+          } catch (e) {}
+        };
+        WS_KR.onerror = function () {};
+        WS_KR.onclose = function () {
+          WS_KR = null;
+          if (STATIC_MODE && WS_KR_RETRY < 8 && (typeof document === 'undefined' || !document.hidden)) {
+            WS_KR_RETRY++;
+            setTimeout(ensureStaticStreams, Math.min(20000, 2500 * WS_KR_RETRY));
+          }
+        };
+      } catch (e) {}
+    }
+  }
+
   async function fetchTvScanQuotes(endpoint, tickerToSym, out) {
     var tickers = Object.keys(tickerToSym);
     if (!tickers.length) return;
     try {
-      var res = await fetch('https://scanner.tradingview.com/' + endpoint + '/scan', {
+      // Omit bid/ask from TradingView scanner because those fields are often frozen/stale;
+      // use 1-minute live close|1 alongside close so prices update continuously with the chart.
+      var res = await fetchWithTimeout('https://scanner.tradingview.com/' + endpoint + '/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
         body: JSON.stringify({
           symbols: { tickers: tickers },
-          columns: ['close', 'change', 'change_abs', 'high', 'low', 'bid', 'ask']
+          columns: ['close|1', 'close', 'change', 'high', 'low']
         })
-      });
+      }, 4500);
       if (!res.ok) return;
       var data = await res.json();
       var rows = data && Array.isArray(data.data) ? data.data : [];
@@ -1972,13 +2107,23 @@
         var sym = tickerToSym[row.s];
         var d = row && row.d;
         if (!sym || !Array.isArray(d)) return;
-        var q = buildStaticQuote(sym, d[0], d[5], d[6], d[1], d[3], d[4], 'TradingView');
+        var c1 = Number(d[0]);
+        var c0 = Number(d[1]);
+        var prev = TV_LAST[sym];
+        var px = (isFinite(c1) && c1 > 0) ? c1 : c0;
+        if (prev && isFinite(c1) && c1 > 0 && isFinite(c0) && c0 > 0) {
+          if (c1 !== prev.c1) px = c1;
+          else if (c0 !== prev.c0) px = c0;
+        }
+        TV_LAST[sym] = { c1: c1, c0: c0 };
+        var q = buildStaticQuote(sym, px, null, null, d[2], d[3], d[4], 'TradingView');
         if (q) out[sym] = q;
       });
     } catch (e) {}
   }
 
   async function fetchStaticQuotes(list) {
+    ensureStaticStreams();
     var out = {};
     var fxMap = {};
     var glMap = {};
@@ -1999,7 +2144,7 @@
         if (missing.indexOf(cSym) > -1) {
           var bn = cSym === 'BTCUSD' ? 'BTCUSDT' : 'ETHUSDT';
           tasks.push(
-            fetch('https://api.binance.com/api/v3/ticker/24hr?symbol=' + bn)
+            fetchWithTimeout('https://api.binance.com/api/v3/ticker/24hr?symbol=' + bn, null, 4000)
               .then(function (r) { return r.ok ? r.json() : null; })
               .then(function (d) {
                 if (d && d.lastPrice) {
@@ -2014,7 +2159,7 @@
       [['XAUUSD', 'XAU'], ['XAGUSD', 'XAG']].forEach(function (pair) {
         if (missing.indexOf(pair[0]) > -1) {
           tasks.push(
-            fetch('https://api.gold-api.com/price/' + pair[1])
+            fetchWithTimeout('https://api.gold-api.com/price/' + pair[1], null, 4000)
               .then(function (r) { return r.ok ? r.json() : null; })
               .then(function (d) {
                 if (d && d.price) {
@@ -2031,7 +2176,7 @@
         tasks.push((async function () {
           try {
             if (!ER_CACHE.rates || Date.now() - ER_CACHE.ts > 60000) {
-              var erRes = await fetch('https://open.er-api.com/v6/latest/USD');
+              var erRes = await fetchWithTimeout('https://open.er-api.com/v6/latest/USD', null, 4000);
               if (erRes.ok) {
                 var erData = await erRes.json();
                 if (erData && erData.rates) {
@@ -2057,6 +2202,20 @@
 
       await Promise.all(tasks);
     }
+
+    // Do not clobber fresh live WebSocket quotes (< 3s old) with slower REST prices;
+    // instead merge H/L & 24h % stats onto the live WebSocket quote.
+    var now = Date.now();
+    Object.keys(out).forEach(function (sym) {
+      var cur = LQ[sym];
+      if (cur && cur._wsTs && now - cur._wsTs < 3000) {
+        var merged = Object.assign({}, cur);
+        if (out[sym].changePct) merged.changePct = out[sym].changePct;
+        if (out[sym].high != null) merged.high = out[sym].high;
+        if (out[sym].low != null) merged.low = out[sym].low;
+        out[sym] = merged;
+      }
+    });
 
     if (Object.keys(out).length) {
       applyQuotesMap(out);
@@ -2098,7 +2257,7 @@
     QUOTES_IN_FLIGHT = true;
     try {
       if (!STATIC_MODE) {
-        var res = await fetch(apiUrl('/api/market/quotes?symbols=' + encodeURIComponent(list.join(','))));
+        var res = await fetchWithTimeout(apiUrl('/api/market/quotes?symbols=' + encodeURIComponent(list.join(','))), null, 4500);
         var ct = (res.headers && res.headers.get('content-type')) || '';
         if (!res.ok || ct.indexOf('json') < 0) {
           STATIC_MODE = true;
@@ -2751,17 +2910,26 @@
   }
 
   /* ===== Boot Loops ===== */
+  if (STATIC_MODE) ensureStaticStreams();
   fetchLiveQuotes(WATCHLIST);
   fetchLiveNews();
   if (QUOTE_TIMER) clearInterval(QUOTE_TIMER);
   if (CHART_TIMER) clearInterval(CHART_TIMER);
   if (NEWS_TIMER) clearInterval(NEWS_TIMER);
   QUOTE_TIMER = setInterval(function () {
-    if (typeof document === 'undefined' || !document.hidden) fetchLiveQuotes();
-  }, 5000);
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!STATIC_MODE && Date.now() - LQS_META.ts < 4200) return;
+    fetchLiveQuotes();
+  }, 3000);
   NEWS_TIMER = setInterval(function () {
     if (typeof document === 'undefined' || !document.hidden) fetchLiveNews();
   }, 180000);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+      if (STATIC_MODE) ensureStaticStreams();
+      fetchLiveQuotes();
+    }
+  });
 
   // Re-render dashboard with live helpers initialized
   all();
